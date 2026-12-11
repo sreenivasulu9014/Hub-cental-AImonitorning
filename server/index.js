@@ -1,9 +1,10 @@
 const express = require('express');
 const cors = require('cors');
 const mysql = require('mysql2/promise');
-const bcrypt = require('bcrypt');
+const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 require('dotenv').config();
+if (process.env.NODE_ENV === 'production') throw new Error('Use backend/index.js for a hosted deployment.');
 const JWT_SECRET = process.env.JWT_SECRET || require('crypto').randomBytes(32).toString('hex');
 
 const app = express();
@@ -971,7 +972,7 @@ async function startServer() {
         process.exit(1);
     }
 
-    app.listen(PORT, () => {
+    app.listen(PORT, '127.0.0.1', () => {
         console.log(`✅ Server running on http://localhost:${PORT}`);
         console.log(`📚 API endpoints available at http://localhost:${PORT}/api`);
     });

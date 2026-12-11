@@ -35,3 +35,10 @@ See [Vite on Vercel](https://vercel.com/docs/frameworks/frontend/vite).
 
 - For Google sign-in, set `GOOGLE_CLIENT_ID` on Render and authorize the exact Vercel origin in the Google OAuth client. For email codes, configure a reachable SMTP service using `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, and `SMTP_FROM`. Either method can create a personal workspace on first sign-in.
 - Open the Vercel home page and load `/login` directly. Sign in using a configured method, add an HTTPS monitor, then check its status and history. Hosted mode skips local sample accounts and keeps development sign-in codes out of API responses.
+
+## Production security settings
+
+- Set a randomly generated `JWT_SECRET` of at least 32 characters, keep `DB_TLS=true`, and enter the database credentials only in Render. Use a database account scoped to `growth99_hub` with the privileges needed for startup migrations.
+- Keep `CORS_ORIGIN` set to the exact frontend origin. The Vercel content security policy allows the Render API at `https://nexwatch-api.onrender.com` and Google Identity Services. Update the CSP if the API moves to another host.
+- Google sign-in uses the public web client ID. Use an authorized JavaScript origin for each frontend domain and keep OAuth client secrets out of NEXWATCH.
+- Application rate limits are per API instance. For multiple backend instances, configure a shared rate-limit store. Browser sessions currently use bearer tokens, and privileged access should also be protected with MFA at the identity provider.

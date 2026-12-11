@@ -11,7 +11,6 @@ interface AuthContextType {
   loginLogs: LoginLog[];
   login: (email: string, otp: string, fullName?: string) => Promise<{ success: boolean }>;
   loginWithGoogle: (credential: string) => Promise<void>;
-  verify2FA: (email: string, token: string) => Promise<boolean>;
   logout: () => void;
   refreshAuth: () => Promise<void>;
   recordMagicLogin: (siteId: number, siteUrl: string, teamName: string) => Promise<void>;
@@ -92,7 +91,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 
   // Inactivity Timeout Logic (15 minutes)
   useEffect(() => {
-    let timeout: NodeJS.Timeout;
+    let timeout: ReturnType<typeof setTimeout>;
 
     const resetTimer = () => {
       if (timeout) clearTimeout(timeout);
@@ -182,38 +181,6 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     toast.success("You are signed in to NEXWATCH.");
   };
 
-  const verify2FA = async (email: string, token: string): Promise<boolean> => {
-    try {
-      const res = await fetch(`${API_URL}/auth/2fa/login`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, token })
-      });
-
-      if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || "Authenticator code not accepted");
-      }
-
-      const { token: authToken, user: userData } = await res.json();
-      localStorage.setItem('auth_token', authToken);
-      setUser({
-        id: userData.id,
-        email: userData.email,
-        name: userData.name,
-        role: userData.role,
-        team_id: userData.team_id,
-        active: Boolean(userData.is_active)
-      } as any);
-      setIsAuthenticated(true);
-      toast.success("Account Secured. Welcome back!");
-      return true;
-    } catch (error: any) {
-      toast.error(error.message);
-      return false;
-    }
-  };
-
   const refreshAuth = async () => {
     try {
       const token = localStorage.getItem('auth_token');
@@ -250,18 +217,6 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const recordMagicLogin = async (siteId: number, siteUrl: string, teamName: string) => {
     if (!user) return;
 
-    let clientIp = "127.0.0.1";
-    try {
-      const ipRes = await fetch("https://api.ipify.org?format=json");
-      if (ipRes.ok) {
-        const data = await ipRes.json();
-        clientIp = data.ip;
-      }
-    } catch (e) {
-      console.warn("Failed to fetch public IP, falling back to backend detection");
-      clientIp = ""; // Let backend decide
-    }
-
     const teamMetadata = dbTeams.find(t => String(t.id) === String(user.team_id));
     const finalTeamName = teamMetadata?.team_name || teamName || "Unknown";
 
@@ -271,7 +226,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       site_url: siteUrl,
       status: "success",
       login_time: new Date().toISOString(),
-      ip_address: clientIp || "0.0.0.0",
+      ip_address: "0.0.0.0",
       city: user.city || "Remote",
       country: user.country || "Global",
       device: "Chrome / Windows",
@@ -285,12 +240,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
           "Content-Type": "application/json",
           "Authorization": `Bearer ${localStorage.getItem('auth_token')}`
         },
-        body: JSON.stringify({
-          ...newLog,
-          ip_address: clientIp,
-          site_id: siteId,
-          team_name: finalTeamName
-        })
+        body: JSON.stringify({ site_id: siteId })
       });
 
       if (response.ok) {
@@ -312,7 +262,6 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       loginLogs: logs,
       login,
       loginWithGoogle,
-      verify2FA,
       logout,
       refreshAuth,
       recordMagicLogin

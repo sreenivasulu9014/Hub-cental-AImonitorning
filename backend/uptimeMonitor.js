@@ -1,4 +1,5 @@
 const express = require('express');
+const { rateLimit } = require('express-rate-limit');
 const axios = require('axios');
 const tls = require('tls');
 const https = require('https');
@@ -10,6 +11,13 @@ const httpsAgent = new https.Agent({
     rejectUnauthorized: false // Allow reading status even when SSL has warnings, SSL check tracks validity separately
 });
 const strictHttpsAgent = new https.Agent({ rejectUnauthorized: true });
+const monitorWriteLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 20,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'Too many monitor updates or checks. Try again shortly.' }
+});
 
 function parseMonitorOptions(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -57,12 +65,12 @@ function readMonitorOptions(value) {
 }
 
 function normalizeUrl(rawUrl) {
-    let trimmed = (rawUrl || '').trim();
+    let trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
     if (!trimmed) return '';
     if (!/^https?:\/\//i.test(trimmed)) {
         trimmed = `https://${trimmed}`;
     }
-    return trimmed;
+    return trimmed.length <= 500 ? trimmed : '';
 }
 
 function isPublicAddress(address) {
@@ -74,17 +82,18 @@ function isPublicAddress(address) {
             (a === 100 && b >= 64 && b <= 127) ||
             (a === 169 && b === 254) ||
             (a === 172 && b >= 16 && b <= 31) ||
-            (a === 192 && (b === 0 || b === 168)) ||
+            (a === 192 && (b === 0 || b === 168 || (b === 88 && octets[2] === 99))) ||
             (a === 198 && (b === 18 || b === 19 || b === 51)) ||
             (a === 203 && b === 0));
     }
     if (family === 6) {
         const normalized = address.toLowerCase();
-        return !(normalized === '::' || normalized === '::1' ||
-            normalized.startsWith('fc') || normalized.startsWith('fd') ||
-            normalized.startsWith('fe8') || normalized.startsWith('fe9') ||
-            normalized.startsWith('fea') || normalized.startsWith('feb') ||
-            normalized.startsWith('ff') || normalized.startsWith('::ffff:'));
+        const [first, second = '0'] = normalized.split(':');
+        const prefix = Number.parseInt(first, 16);
+        const subnet = Number.parseInt(second || '0', 16);
+        return prefix >= 0x2000 && prefix <= 0x3fff &&
+            !(prefix === 0x2001 && (subnet < 0x200 || subnet === 0xdb8)) &&
+            prefix !== 0x2002 && !(prefix === 0x3fff && subnet < 0x1000);
     }
     return false;
 }
@@ -121,8 +130,12 @@ async function validateMonitorUrl(rawUrl) {
     if (parsed.port && !['80', '443'].includes(parsed.port)) {
         throw new Error('Website monitors only support standard HTTP (80) and HTTPS (443) ports');
     }
+    const hostname = parsed.hostname.replace(/^\[|\]$/g, '');
+    if (net.isIP(hostname) && !isPublicAddress(hostname)) {
+        throw new Error('Monitor target must use a public IP address');
+    }
     await new Promise((resolve, reject) => {
-        safeLookup(parsed.hostname, {}, (error) => {
+        safeLookup(hostname, {}, (error) => {
             // Keep an unresolved site monitorable so DNS failures become real DOWN checks.
             // The request-time lookup still blocks private or reserved IPs.
             if (error && error.code !== 'ENOTFOUND' && error.code !== 'EAI_AGAIN') return reject(error);
@@ -675,10 +688,10 @@ function createUptimeRouter(pool) {
     });
 
     // POST add new monitor and immediately run first live check
-    router.post('/monitors', async (req, res) => {
+    router.post('/monitors', monitorWriteLimiter, async (req, res) => {
         if (!canWrite(req, res)) return;
         const { name, url, method, check_interval, timeout_ms, expected_status, monitor_options } = req.body;
-        if (!name || !url) {
+        if (typeof name !== 'string' || !name.trim() || name.trim().length > 120 || typeof url !== 'string') {
             return res.status(400).json({ error: 'Monitor name and valid URL are required' });
         }
 
@@ -730,10 +743,13 @@ function createUptimeRouter(pool) {
     });
 
     // PUT update monitor or toggle pause
-    router.put('/monitors/:id', async (req, res) => {
+    router.put('/monitors/:id', monitorWriteLimiter, async (req, res) => {
         if (!canWrite(req, res)) return;
         const { id } = req.params;
         const { name, url, method, check_interval, timeout_ms, expected_status, is_paused, monitor_options } = req.body;
+        if (name !== undefined && (typeof name !== 'string' || !name.trim() || name.trim().length > 120)) {
+            return res.status(400).json({ error: 'Enter a monitor name of up to 120 characters.' });
+        }
 
         try {
             const existing = await visibleMonitor(req, id);
@@ -819,7 +835,7 @@ function createUptimeRouter(pool) {
     });
 
     // POST check single monitor immediately
-    router.post('/monitors/:id/check', async (req, res) => {
+    router.post('/monitors/:id/check', monitorWriteLimiter, async (req, res) => {
         if (!canWrite(req, res)) return;
         try {
             const monitor = await visibleMonitor(req, req.params.id);
@@ -833,7 +849,7 @@ function createUptimeRouter(pool) {
     });
 
     // POST check all active monitors now
-    router.post('/check-all', async (req, res) => {
+    router.post('/check-all', monitorWriteLimiter, async (req, res) => {
         if (!canWrite(req, res)) return;
         try {
             const result = await runCheckBatch(pool, false, isAdmin(req) ? null : req.user?.team_id);

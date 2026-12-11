@@ -10,11 +10,15 @@ const geoip = require('geoip-lite');
 const axios = require('axios');
 const crypto = require('crypto');
 const nodemailer = require('nodemailer');
+const helmet = require('helmet');
 const { OAuth2Client } = require('google-auth-library');
 require('dotenv').config();
 const isProduction = process.env.NODE_ENV === 'production';
-if (isProduction && !process.env.JWT_SECRET) {
-    throw new Error('Set JWT_SECRET before starting the production API.');
+if (isProduction && (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32)) {
+    throw new Error('Set a JWT_SECRET of at least 32 characters before starting the production API.');
+}
+if (isProduction && (!process.env.DB_HOST || !process.env.DB_USER || !process.env.DB_PASSWORD || process.env.DB_TLS !== 'true')) {
+    throw new Error('Set DB_HOST, DB_USER, DB_PASSWORD, and DB_TLS=true for the production database.');
 }
 const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
 const {
@@ -24,6 +28,24 @@ const {
 } = require('./uptimeMonitor');
 
 const app = express();
+app.disable('x-powered-by');
+const proxyHops = Number(process.env.TRUST_PROXY_HOPS || 0);
+if (!Number.isSafeInteger(proxyHops) || proxyHops < 0) throw new Error('TRUST_PROXY_HOPS must be a nonnegative integer.');
+app.set('trust proxy', proxyHops);
+const isAdmin = (user) => user?.role === 'admin' || user?.role === 'super_admin';
+const managesUser = (actor, target) => actor.role === 'super_admin' || (actor.role === 'admin' && !isAdmin(target));
+const isActive = (user) => user?.is_active && user.account_status !== 'SUSPENDED';
+const accountRoles = ['readonly', 'user', 'admin', 'super_admin'];
+const canAssignRole = (actor, role) => accountRoles.includes(role) && (actor.role === 'super_admin' || !isAdmin({ role }));
+const normalizeEmail = (value) => typeof value === 'string' ? value.trim().toLowerCase() : '';
+const validEmail = (email) => email.length <= 254 && /^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]+$/.test(email);
+const makeLimiter = (limit, windowMs) => rateLimit({
+    limit, windowMs, standardHeaders: 'draft-7', legacyHeaders: false,
+    message: { error: 'Too many requests. Try again later.' }
+});
+const requireAdmin = (req, res, next) => isAdmin(req.user)
+    ? next()
+    : res.status(403).json({ error: 'Administrator access required.' });
 
 /**
  * 🕵️ REAL IP DETECTION HELPER
@@ -41,7 +63,7 @@ const PORT = process.env.PORT || 3000;
 // ==============================================
 // CRITICAL FIX: Force IPv4 binding
 // ==============================================
-const HOST = '0.0.0.0';  // This makes it work on both IPv4 and IPv6!
+const HOST = isProduction ? '0.0.0.0' : '127.0.0.1';
 
 // ==============================================
 // 🔐 FINAL STRICT GEO + VPN BLOCK SETTINGS
@@ -59,11 +81,12 @@ const BANNED_ASNS = [
 const ipCache = new Map();
 const CACHE_TTL = 60 * 60 * 1000; // 1 hour cache
 
-// Auth Middleware to decode simple mock token
+// Verify the signed session and use the current account permissions from MySQL.
 async function authenticate(req, res, next) {
-    // Bypass routes for initial login, health checks, and public Live Uptime Monitor
-    const publicAuthRoutes = ['/auth/identify', '/auth/otp/send', '/auth/otp/verify', '/auth/2fa/login', '/auth/google', '/auth/google/config', '/health', '/system/health'];
-    if (publicAuthRoutes.includes(req.path)) return next();
+    const publicReads = ['/auth/google/config', '/health', '/system/health'];
+    const publicWrites = ['/auth/otp/send', '/auth/otp/verify', '/auth/google'];
+    if ((['GET', 'HEAD'].includes(req.method) && publicReads.includes(req.path)) ||
+        (req.method === 'POST' && publicWrites.includes(req.path))) return next();
 
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -73,7 +96,7 @@ async function authenticate(req, res, next) {
     const token = authHeader.split(' ')[1];
     try {
         const secret = JWT_SECRET;
-        const decoded = jwt.verify(token, secret);
+        const decoded = jwt.verify(token, secret, { algorithms: ['HS256'] });
 
         if (!decoded || !decoded.id) {
             return res.status(401).json({ error: 'Invalid token format' });
@@ -85,6 +108,7 @@ async function authenticate(req, res, next) {
         }
 
         const user = rows[0];
+        if (!isActive(user)) return res.status(401).json({ error: 'Session invalid or expired' });
 
         if (user.account_status === 'SELF_SERVICE') {
             const allowedSelfServicePath = req.method === 'GET' && (
@@ -108,14 +132,8 @@ async function authenticate(req, res, next) {
 
         req.user = user;
 
-        // 🔐 Check Account Status
-        if (req.user.account_status === 'SUSPENDED') {
-            return res.status(403).json({ error: 'Access Denied: Your account has been suspended by an administrator.' });
-        }
-
         next();
     } catch (error) {
-        console.error('[AUTH] Token verification failed:', error.message);
         return res.status(401).json({ error: 'Session invalid or expired' });
     }
 }
@@ -130,7 +148,7 @@ async function securityMiddleware(req, res, next) {
         const ip = getRealIP(req);
 
         // 🏠 LOCAL BYPASS (Essential for Development)
-        const isLocal = ip === '::1' || ip === '127.0.0.1' || ip.startsWith('192.168.') || ip.startsWith('10.') || ip.startsWith('172.');
+        const isLocal = !isProduction && (ip === '::1' || ip === '127.0.0.1');
         if (isLocal) return next();
 
         // ⚡ CHECK CACHE
@@ -161,11 +179,14 @@ async function securityMiddleware(req, res, next) {
             return next();
         }
 
-        const response = await axios.get(`https://ipqualityscore.com/api/json/ip/${apiKey}/${ip}`);
+        const response = await axios.get(`https://ipqualityscore.com/api/json/ip/${encodeURIComponent(apiKey)}/${encodeURIComponent(ip)}`, {
+            timeout: 3000,
+            maxRedirects: 0
+        });
         const data = response.data;
 
         if (!data.success) {
-            console.error('[SECURITY] IPQualityScore Error:', data.message);
+            console.error('[SECURITY] IPQualityScore rejected the request.');
             // On API error, we allow after Geo check as a fallback (fail-open)
             return next();
         }
@@ -187,7 +208,7 @@ async function securityMiddleware(req, res, next) {
         ipCache.set(ip, { allowed: true, timestamp: now });
         next();
     } catch (error) {
-        console.error('Security Middleware Error:', error.message);
+        console.error('[SECURITY] IP verification failed:', error.code || error.name);
         // Fail-safe to allow if middleware blows up, or block? 
         // User requested strict, so maybe block? But better to allow and fix the bug.
         next();
@@ -269,41 +290,70 @@ async function recordAuditLog(adminId, actionType, targetType, targetId, oldValu
             (admin_id, action_type, target_type, target_id, old_value, new_value, ip_address)
             VALUES (?, ?, ?, ?, ?, ?, ?)`,
             [adminId || null, actionType, targetType, targetId || null,
-            JSON.stringify(oldValue) || null, JSON.stringify(newValue) || null, ip]
+            serializeAuditValue(oldValue), serializeAuditValue(newValue), ip]
         );
     } catch (error) {
         console.error('[AUDIT] Failed to record log:', error.message);
     }
 }
 
+function serializeAuditValue(value) {
+    if (value == null) return null;
+    return JSON.stringify(value, (key, item) =>
+        /secret|password|token|credential|api[_-]?key|authorization|code_hash/i.test(key) ? undefined : item
+    );
+}
+
+function redactAuditValue(value) {
+    if (value == null) return null;
+    try { return serializeAuditValue(JSON.parse(value)); } catch { return null; }
+}
+
+function publicUserRecord({ two_factor_secret, password, password_hash, ...user }) {
+    return user;
+}
+
 // ==============================================
 // Middleware
 // ==============================================
+app.use(helmet({
+    strictTransportSecurity: isProduction ? undefined : false
+}));
+app.use('/api', (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    next();
+});
 app.use(cors({
     origin: (origin, callback) => {
         // Vite may choose 8081 (or another port) when its default port is occupied.
         const isLocalDevelopmentOrigin = !isProduction && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
         const isConfiguredOrigin = origin === process.env.CORS_ORIGIN;
         if (!origin || isLocalDevelopmentOrigin || isConfiguredOrigin) return callback(null, true);
-        return callback(new Error('Origin is not allowed by CORS'));
+        const error = new Error('Origin is not allowed.');
+        error.status = 403;
+        return callback(error);
     },
-    credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization']
 }));
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS || 0));
-
-// Pre-flight CORS for all routes
-app.options('*', cors());
+app.use('/api', makeLimiter(240, 60_000));
+app.use(express.json({ limit: '32kb' }));
+app.use(express.urlencoded({ limit: '32kb', extended: false, parameterLimit: 50 }));
+app.use('/api', (req, res, next) => {
+    if (req.body === undefined) req.body = {};
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+        return res.status(400).json({ error: 'Provide a request object.' });
+    }
+    next();
+});
 
 // Apply security middleware GLOBALLY to all routes
 app.use(securityMiddleware);
 
 // Auth middleware applied to API routes
 app.use('/api', authenticate);
+app.use(['/api/admin', '/api/security'], requireAdmin);
 
 // ==============================================
 // Database Configuration
@@ -1118,9 +1168,9 @@ app.post('/api/sites', async (req, res) => {
         console.error('CRITICAL: Error creating site:', error.message);
         console.error('Full error stack:', error.stack);
         if (error.code === 'ER_DUP_ENTRY') {
-            res.status(409).json({ error: 'Site URL already exists', details: error.message });
+            res.status(409).json({ error: 'Site URL already exists' });
         } else {
-            res.status(500).json({ error: 'Failed to create site', details: error.message });
+            res.status(500).json({ error: 'Failed to create site' });
         }
     } finally {
         connection.release();
@@ -1215,7 +1265,7 @@ app.put('/api/sites/:id', async (req, res) => {
     } catch (error) {
         await connection.rollback();
         console.error(`[SITES] ERROR updating site ${siteId}:`, error.message);
-        res.status(500).json({ error: 'Failed to update site', details: error.message });
+        res.status(500).json({ error: 'Failed to update site' });
     } finally {
         connection.release();
     }
@@ -1248,6 +1298,9 @@ app.delete('/api/sites/:id', async (req, res) => {
 
 // Get sites assigned to a specific user
 app.get('/api/users/:id/sites', async (req, res) => {
+    if (!isAdmin(req.user) && Number(req.params.id) !== Number(req.user.id)) {
+        return res.status(403).json({ error: 'Access denied.' });
+    }
     try {
         const [rows] = await pool.execute(`
             SELECT s.id, s.site_name, s.site_url 
@@ -1320,7 +1373,7 @@ app.get('/api/users', async (req, res) => {
             LEFT JOIN teams t ON u.team_id = t.id 
             ORDER BY u.created_at DESC
             `);
-        res.json(rows);
+        res.json(rows.map(publicUserRecord));
     } catch (error) {
         console.error('Error fetching users:', error);
         res.status(500).json({ error: 'Failed to fetch users' });
@@ -1332,21 +1385,26 @@ app.post('/api/users', async (req, res) => {
     if (req.user.role !== 'admin' && req.user.role !== 'super_admin') {
         return res.status(403).json({ error: 'Unauthorized: Admin access required' });
     }
-    const { full_name, email, team_id, role, city, country } = req.body;
+    const { full_name, team_id, role = 'user', city, country } = req.body;
+    const email = normalizeEmail(req.body.email);
+    if (!validEmail(email) || typeof full_name !== 'string' || !full_name.trim() || full_name.length > 100) {
+        return res.status(400).json({ error: 'Provide a valid email and a name of up to 100 characters.' });
+    }
+    if (!canAssignRole(req.user, role)) return res.status(403).json({ error: 'Role assignment is not allowed.' });
     try {
         const [result] = await pool.execute(
             'INSERT INTO users (full_name, email, team_id, role, city, country) VALUES (?, ?, ?, ?, ?, ?)',
-            [full_name, email, team_id, role || 'user', city || null, country || null]
+            [full_name.trim(), email, team_id ?? null, role, city || null, country || null]
         );
         const [user] = await pool.execute('SELECT * FROM users WHERE id = ?', [result.insertId]);
 
         // 📜 AUDIT LOG
         await recordAuditLog(req.user.id, 'CREATE_USER', 'USER', result.insertId, null, user[0], req);
 
-        res.status(201).json(user[0]);
+        res.status(201).json(publicUserRecord(user[0]));
     } catch (error) {
         console.error('Error creating user:', error.message);
-        res.status(500).json({ error: 'Failed to create user', details: error.message });
+        res.status(500).json({ error: 'Failed to create user' });
     }
 });
 
@@ -1356,16 +1414,22 @@ app.put('/api/users/:id', async (req, res) => {
         return res.status(403).json({ error: 'Unauthorized: Admin access required' });
     }
     const { full_name, team_id, role, is_active, city, country, account_status } = req.body;
+    if (role !== undefined && !canAssignRole(req.user, role)) {
+        return res.status(403).json({ error: 'Role assignment is not allowed.' });
+    }
+    if (account_status !== undefined && !['ACTIVE', 'SUSPENDED', 'SELF_SERVICE'].includes(account_status)) {
+        return res.status(400).json({ error: 'Invalid account status.' });
+    }
     const id = req.params.id;
     try {
         const [oldUsers] = await pool.execute('SELECT * FROM users WHERE id = ?', [id]);
         if (oldUsers.length === 0) return res.status(404).json({ error: 'User not found' });
         const oldUser = oldUsers[0];
+        if (!managesUser(req.user, oldUser)) return res.status(403).json({ error: 'Account management is not allowed.' });
 
         // Check if team changed, if so increment session version to invalidate old tokens
         let sessionVersionSql = '';
-        if (team_id !== undefined && parseInt(oldUser.team_id) !== parseInt(team_id)) {
-            console.log(`[AUTH] Team changed for user ${id} from ${oldUser.team_id} to ${team_id}. Invalidate sessions.`);
+        if (team_id !== undefined || role !== undefined || is_active !== undefined || account_status !== undefined) {
             sessionVersionSql = ', session_version = session_version + 1, force_logout = 1';
 
             // 🚀 FORCE LOGOUT: Clear all active site sessions for this user
@@ -1396,10 +1460,10 @@ app.put('/api/users/:id', async (req, res) => {
         await recordAuditLog(req.user.id, 'UPDATE_USER', 'USER', id, oldUser, req.body, req);
 
         const [user] = await pool.execute('SELECT * FROM users WHERE id = ?', [id]);
-        res.json(user[0]);
+        res.json(publicUserRecord(user[0]));
     } catch (error) {
         console.error('Error updating user:', error.message);
-        res.status(500).json({ error: 'Failed to update user', details: error.message });
+        res.status(500).json({ error: 'Failed to update user' });
     }
 });
 
@@ -1410,6 +1474,8 @@ app.delete('/api/users/:id', async (req, res) => {
     }
     try {
         const [user] = await pool.execute('SELECT * FROM users WHERE id = ?', [req.params.id]);
+        if (user.length && !managesUser(req.user, user[0])) return res.status(403).json({ error: 'Account management is not allowed.' });
+        if (Number(req.params.id) === Number(req.user.id)) return res.status(400).json({ error: 'You cannot delete the account you are signed in to.' });
         await pool.execute('DELETE FROM users WHERE id = ?', [req.params.id]);
 
         // 📜 AUDIT LOG
@@ -1511,12 +1577,14 @@ app.get('/api/auth/google/config', (req, res) => {
     res.json({ client_id: process.env.GOOGLE_CLIENT_ID || '' });
 });
 
-const googleLoginLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 20, standardHeaders: true, legacyHeaders: false });
+const googleLoginLimiter = makeLimiter(20, 10 * 60_000);
 app.post('/api/auth/google', googleLoginLimiter, async (req, res) => {
     const clientId = process.env.GOOGLE_CLIENT_ID;
     if (!clientId) return res.status(503).json({ error: 'Google sign-in is not configured yet.' });
-    const credential = String(req.body.credential || '');
-    if (!credential) return res.status(400).json({ error: 'Google credential is required.' });
+    const { credential } = req.body;
+    if (typeof credential !== 'string' || !credential || credential.length > 8192) {
+        return res.status(400).json({ error: 'A valid Google credential is required.' });
+    }
 
     try {
         const client = new OAuth2Client(clientId);
@@ -1525,7 +1593,11 @@ app.post('/api/auth/google', googleLoginLimiter, async (req, res) => {
         if (!profile?.email || profile.email_verified !== true) {
             return res.status(401).json({ error: 'Use a verified Google account to continue.' });
         }
-        const email = String(profile.email).trim().toLowerCase();
+        const email = normalizeEmail(profile.email);
+        if (!validEmail(email) || !profile.sub) return res.status(401).json({ error: 'Google sign-in failed.' });
+        if (!email.endsWith('@gmail.com') && !profile.hd) {
+            return res.status(401).json({ error: 'Use email verification for this address.' });
+        }
         const user = await provisionSelfServiceUser(email, profile.name);
         const geo = geoip.lookup(getRealIP(req));
         await pool.execute(
@@ -1543,14 +1615,14 @@ app.post('/api/auth/google', googleLoginLimiter, async (req, res) => {
             user: { id: user.id, email: user.email, name: user.full_name, role: user.role, team_id: user.team_id, is_active: user.is_active }
         });
     } catch (error) {
-        console.error('Google sign-in error:', error.message);
-        res.status(401).json({ error: error.message || 'Google sign-in failed.' });
+        console.warn('[AUTH] Google sign-in was rejected.');
+        res.status(401).json({ error: 'Google sign-in failed.' });
     }
 });
 
-app.post('/api/auth/otp/send', async (req, res) => {
-    const email = String(req.body.email || '').trim().toLowerCase();
-    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+app.post('/api/auth/otp/send', makeLimiter(10, 10 * 60_000), async (req, res) => {
+    const email = normalizeEmail(req.body.email);
+    if (!validEmail(email)) {
         return res.status(400).json({ error: 'Enter a valid email address.' });
     }
     try {
@@ -1559,13 +1631,13 @@ app.post('/api/auth/otp/send', async (req, res) => {
             return res.json({ success: true, message: 'If the account is authorized, a code has been sent.' });
         }
 
-        const ip = getRealIP(req);
-        const throttleKey = `${email}:${ip}`;
-        const previousRequest = otpSendTimes.get(throttleKey) || 0;
-        if (Date.now() - previousRequest < 30000) {
+        const now = Date.now();
+        for (const [address, expires] of otpSendTimes) if (expires <= now) otpSendTimes.delete(address);
+        if (otpSendTimes.has(email)) {
             return res.status(429).json({ error: 'Please wait 30 seconds before requesting another code.' });
         }
-        otpSendTimes.set(throttleKey, Date.now());
+        if (otpSendTimes.size >= 10_000) return res.status(429).json({ error: 'Please try again shortly.' });
+        otpSendTimes.set(email, now + 30_000);
 
         const smtpConfigured = Boolean(process.env.SMTP_HOST && process.env.SMTP_FROM);
         if (process.env.NODE_ENV === 'production' && !smtpConfigured) {
@@ -1585,6 +1657,7 @@ app.post('/api/auth/otp/send', async (req, res) => {
                 host: process.env.SMTP_HOST,
                 port: Number(process.env.SMTP_PORT || 587),
                 secure: Number(process.env.SMTP_PORT || 587) === 465,
+                requireTLS: isProduction,
                 auth: process.env.SMTP_USER ? { user: process.env.SMTP_USER, pass: process.env.SMTP_PASSWORD } : undefined
             });
             await transporter.sendMail({
@@ -1596,7 +1669,8 @@ app.post('/api/auth/otp/send', async (req, res) => {
         }
 
         const socketIp = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
-        const localDevelopment = process.env.NODE_ENV === 'development' && ['127.0.0.1', '::1'].includes(socketIp);
+        const localDevelopment = !smtpConfigured && process.env.NODE_ENV === 'development' &&
+            proxyHops === 0 && ['127.0.0.1', '::1'].includes(socketIp);
         res.json({
             success: true,
             message: smtpConfigured ? 'A sign-in code was sent to your email.' : 'Development code generated.',
@@ -1609,10 +1683,13 @@ app.post('/api/auth/otp/send', async (req, res) => {
 });
 
 // Real Verify OTP against DB
-app.post('/api/auth/otp/verify', async (req, res) => {
-    const email = String(req.body.email || '').trim().toLowerCase();
+app.post('/api/auth/otp/verify', makeLimiter(25, 10 * 60_000), async (req, res) => {
+    const email = normalizeEmail(req.body.email);
     const { otp } = req.body;
     const userIp = getRealIP(req);
+    if (!validEmail(email) || typeof otp !== 'string' || !/^\d{6}$/.test(otp)) {
+        return res.status(400).json({ error: 'Enter a valid email and the six-digit sign-in code.' });
+    }
 
     // Security check is now handled by Global Middleware
     // Helper for recording logs
@@ -1636,23 +1713,13 @@ app.post('/api/auth/otp/verify', async (req, res) => {
         }
     };
 
-    if (!otp || otp.length !== 6) {
-        await recordLog({ email, status: 'failed' });
-        return res.status(401).json({ error: 'Invalid OTP format. Access denied.' });
-    }
-
     try {
         const [rows] = await pool.execute('SELECT u.*, t.team_name FROM users u LEFT JOIN teams t ON u.team_id = t.id WHERE u.email = ?', [email]);
         let user = rows[0] || null;
 
-        if (user && !user.is_active) {
+        if (user && !isActive(user)) {
             await recordLog({ email, userId: user.id, teamId: user.team_id, teamName: user.team_name, status: 'failed' });
             return res.status(403).json({ error: 'Account Revoked: Contact system administrator' });
-        }
-
-        if (!/^\d{6}$/.test(String(otp))) {
-            await recordLog({ email, userId: user?.id, teamId: user?.team_id, teamName: user?.team_name, status: 'failed' });
-            return res.status(401).json({ error: 'Enter the six-digit code sent for this sign-in.' });
         }
 
         const [codes] = await pool.execute(
@@ -1674,8 +1741,6 @@ app.post('/api/auth/otp/verify', async (req, res) => {
         if (consumeResult.affectedRows !== 1) {
             return res.status(401).json({ error: 'This sign-in code has expired or was already used.' });
         }
-
-        console.log(`[AUTH] Verifying user: ${email}, Source IP: ${userIp}`);
 
         user = user || await provisionSelfServiceUser(email, req.body.full_name);
         if (!user.is_active) {
@@ -1725,50 +1790,10 @@ app.post('/api/auth/otp/verify', async (req, res) => {
 });
 
 // Verify token and get current user profile
-app.get('/api/auth/me', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-        return res.status(401).json({ error: 'No token provided' });
-    }
-
-    const token = authHeader.split(' ')[1];
-
-    try {
-        const secret = JWT_SECRET;
-        const decoded = jwt.verify(token, secret);
-
-        if (!decoded || !decoded.email) {
-            return res.status(401).json({ error: 'Invalid token format' });
-        }
-
-        const [rows] = await pool.execute('SELECT * FROM users WHERE email = ?', [decoded.email]);
-        if (rows.length === 0) {
-            return res.status(404).json({ error: 'User no longer exists' });
-        }
-
-        const user = rows[0];
-
-        // Ensure session version is still valid (Force logout if team changed)
-        if (decoded.version !== user.session_version) {
-            return res.status(401).json({ error: 'Session outdated. Please re-authenticate.' });
-        }
-
-        res.json({
-            user: {
-                id: user.id,
-                email: user.email,
-                name: user.full_name,
-                role: user.role,
-                team_id: user.team_id,
-                is_active: user.is_active
-            }
-        });
-    } catch (error) {
-        console.error('Session verify error:', error);
-        res.status(401).json({ error: 'Session expired or invalid token' });
-    }
+app.get('/api/auth/me', (req, res) => {
+    const { id, email, full_name, role, team_id, is_active } = req.user;
+    res.json({ user: { id, email, name: full_name, role, team_id, is_active } });
 });
-
 
 /**
  * 🔐 GENERATE SECURE SSO TOKEN (JWT)
@@ -1784,6 +1809,7 @@ app.post('/api/auth/sso/generate', async (req, res) => {
         return res.status(400).json({ error: 'Missing site_id' });
     }
     if (!secret) return res.status(503).json({ error: 'SSO is not configured' });
+    if (user.role === 'readonly') return res.status(403).json({ error: 'Site sign-in is not allowed.' });
 
     try {
         // 1. Fetch live user details - Single Source of Truth
@@ -1795,6 +1821,9 @@ app.post('/api/auth/sso/generate', async (req, res) => {
         const [sites] = await pool.execute('SELECT * FROM sites WHERE id = ?', [site_id]);
         if (sites.length === 0) return res.status(404).json({ error: 'Target site not found' });
         const site = sites[0];
+        if (!isAdmin(freshUser) && !await hasSiteAccess(freshUser, site.id)) {
+            return res.status(403).json({ error: 'Site sign-in is not allowed.' });
+        }
 
         // 3. Fetch team details for the LIVE user team
         const [teams] = await pool.execute(
@@ -1827,10 +1856,6 @@ app.post('/api/auth/sso/generate', async (req, res) => {
             site: domain,
             jti: Math.random().toString(36).substring(2) + Date.now()
         };
-
-        const debugLog = `[${new Date().toISOString()}] SSO for ${freshUser.email} | Team: ${team.team_name} | Target WP User: ${team.wp_account_username} | Site: ${domain}\n`;
-        require('fs').appendFileSync('sso_debug.log', debugLog);
-        console.log(debugLog);
 
         const token = jwt.sign(payload, secret, { expiresIn: '30s' });
         await checkSiteAccess(user.id, site.id, token);
@@ -2034,37 +2059,33 @@ app.get('/api/security/alerts', async (req, res) => {
     }
 });
 
-// Record a new login log (Magic Login)
-app.post('/api/logs/login', async (req, res) => {
-    const { user_email, site_id, team_name, status, ip_address, city, country, browser, os, device_type } = req.body;
+async function hasSiteAccess(user, siteId) {
+    const [access] = await pool.execute(
+        `SELECT 1 FROM site_access WHERE team_id = ? AND site_id = ?
+         UNION ALL SELECT 1 FROM user_site_access WHERE user_id = ? AND site_id = ? LIMIT 1`,
+        [user.team_id, siteId, user.id, siteId]
+    );
+    return access.length > 0;
+}
 
+// Record the signed-in user's WordPress launch.
+app.post('/api/logs/login', async (req, res) => {
+    const siteId = Number(req.body.site_id);
+    if (!Number.isSafeInteger(siteId) || siteId <= 0) return res.status(400).json({ error: 'A valid site is required.' });
+    const user = req.user;
     try {
-        const [users] = await pool.execute('SELECT id, team_id FROM users WHERE email = ?', [user_email]);
-        const user = users[0] || {};
+        if (!isAdmin(user) && !await hasSiteAccess(user, siteId)) {
+            return res.status(403).json({ error: 'Site access is not allowed.' });
+        }
+        const ip = getRealIP(req);
+        const geo = geoip.lookup(ip);
 
         const [result] = await pool.execute(
             `INSERT INTO login_logs
-            (user_id, user_email, site_id, ip_address, country, city, device_type, browser, os, status)
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-                user.id || null,
-                user_email,
-                site_id || null,
-                (ip_address && ip_address !== '127.0.0.1') ? ip_address : (req.headers['x-forwarded-for']?.split(',')[0] || req.ip || '0.0.0.0'),
-                country || 'Global',
-                city || 'Remote',
-                device_type || 'Desktop',
-                browser || 'Chrome',
-                os || 'Windows',
-                status || 'success'
-            ]
+            (user_id, user_email, site_id, ip_address, country, city, status)
+            VALUES (?, ?, ?, ?, ?, ?, 'success')`,
+            [user.id, user.email, siteId, ip, geo?.country || 'Unknown', geo?.city || 'Remote']
         );
-
-        // 🔐 ENFORCE CONCURRENT SESSION LIMIT
-        if (user.id && site_id && status === 'success') {
-            const sessionToken = req.headers.authorization || 'unknown';
-            await checkSiteAccess(user.id, site_id, sessionToken);
-        }
 
         res.status(201).json({ success: true, logId: result.insertId });
     } catch (error) {
@@ -2159,11 +2180,13 @@ app.get('/api/system/stats', async (req, res) => {
 // AI INTELLIGENCE ENDPOINTS (GEMINI & DEEPSEEK)
 // ==============================================
 
-app.post('/api/ai/chat', async (req, res) => {
+app.post('/api/ai/chat', makeLimiter(12, 60_000), async (req, res) => {
     const { prompt, model = 'gemini', systemPrompt } = req.body;
 
-    if (!prompt) {
-        return res.status(400).json({ error: 'Prompt is required' });
+    if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 8000 ||
+        !['gemini', 'deepseek', 'gpt'].includes(model) ||
+        (systemPrompt !== undefined && (typeof systemPrompt !== 'string' || systemPrompt.length > 2000))) {
+        return res.status(400).json({ error: 'Provide a supported model and a valid prompt.' });
     }
 
     try {
@@ -2268,17 +2291,13 @@ app.post('/api/ai/chat', async (req, res) => {
             });
         }
     } catch (error) {
-        console.error('AI Service Error:', error.message);
-        res.status(500).json({
-            error: 'AI operation failed',
-            message: error.message,
-            tip: 'Ensure API keys are correctly configured in .env'
-        });
+        console.error('[AI] Provider request failed.');
+        res.status(502).json({ error: 'AI provider unavailable.' });
     }
 });
 
 // Test AI Connectivity
-app.get('/api/ai/test', async (req, res) => {
+app.get('/api/ai/test', requireAdmin, makeLimiter(5, 60_000), async (req, res) => {
     const results = { gemini: null, deepseek: null, gpt: null };
 
     try {
@@ -2401,11 +2420,14 @@ app.post('/api/auth/2fa/disable', async (req, res) => {
 });
 
 // Admin Reset 2FA (For any user)
-app.post('/api/users/:id/2fa/reset', async (req, res) => {
+app.post('/api/users/:id/2fa/reset', requireAdmin, async (req, res) => {
     const { id } = req.params;
     try {
+        const [[target]] = await pool.execute('SELECT role FROM users WHERE id = ?', [id]);
+        if (!target) return res.status(404).json({ error: 'User not found.' });
+        if (!managesUser(req.user, target)) return res.status(403).json({ error: 'Account management is not allowed.' });
         await pool.execute(
-            'UPDATE users SET two_factor_secret = NULL, two_factor_enabled = FALSE WHERE id = ?',
+            'UPDATE users SET two_factor_secret = NULL, two_factor_enabled = FALSE, session_version = session_version + 1 WHERE id = ?',
             [id]
         );
 
@@ -2542,7 +2564,9 @@ app.get('/api/admin/monitoring/audit-logs', async (req, res) => {
             ORDER BY sal.created_at DESC
             LIMIT 100
         `);
-        res.json(rows);
+        res.json(rows.map(({ old_value, new_value, ...entry }) => ({
+            ...entry, old_value: redactAuditValue(old_value), new_value: redactAuditValue(new_value)
+        })));
     } catch (error) {
         res.status(500).json({ error: 'Failed to fetch audit logs' });
     }
@@ -2603,6 +2627,9 @@ app.post('/api/admin/monitoring/force-logout', async (req, res) => {
     }
     const { user_id, site_id } = req.body;
     try {
+        const [[target]] = await pool.execute('SELECT role FROM users WHERE id = ?', [user_id ?? null]);
+        if (!target) return res.status(404).json({ error: 'User not found.' });
+        if (!managesUser(req.user, target)) return res.status(403).json({ error: 'Account management is not allowed.' });
         if (site_id) {
             // Force close specific site session
             await pool.execute(
@@ -2612,7 +2639,8 @@ app.post('/api/admin/monitoring/force-logout', async (req, res) => {
             await recordAuditLog(req.user.id, 'FORCE_LOGOUT_SITE', 'USER_SESSION', user_id, null, { site_id }, req);
         } else {
             // Suspend user account (Force logout from Hub)
-            await pool.execute("UPDATE users SET account_status = 'SUSPENDED' WHERE id = ?", [user_id]);
+            await pool.execute("UPDATE users SET account_status = 'SUSPENDED', session_version = session_version + 1 WHERE id = ?", [user_id]);
+            await pool.execute('DELETE FROM user_active_sites WHERE user_id = ?', [user_id]);
             await recordAuditLog(req.user.id, 'SUSPEND_USER', 'USER', user_id, 'ACTIVE', 'SUSPENDED', req);
         }
         res.json({ success: true, message: 'Session termination initiated' });
@@ -2641,62 +2669,6 @@ app.get('/', (req, res) => {
     });
 });
 
-// Final 2FA Login Verification
-app.post('/api/auth/2fa/login', async (req, res) => {
-    const { email, token } = req.body;
-    const userIp = getRealIP(req);
-
-    try {
-        const [rows] = await pool.execute('SELECT * FROM users WHERE email = ?', [email]);
-        if (rows.length === 0) return res.status(404).json({ error: 'User not found' });
-
-        const user = rows[0];
-
-        // Update location and IP on 2FA login too
-        const geo = geoip.lookup(userIp);
-        await pool.execute(
-            'UPDATE users SET ip_address = ?, last_ip = ?, last_login = CURRENT_TIMESTAMP, city = ?, country = ? WHERE id = ?',
-            [userIp, userIp, geo?.city || user.city, geo?.country || user.country, user.id]
-        );
-        if (!user.two_factor_enabled || !user.two_factor_secret) {
-            return res.status(400).json({ error: '2FA not enabled for this account' });
-        }
-
-        const verified = speakeasy.totp.verify({
-            secret: user.two_factor_secret,
-            encoding: 'base32',
-            token: token,
-            window: 1
-        });
-
-        if (verified) {
-            const secret = JWT_SECRET;
-            const authToken = jwt.sign(
-                { id: user.id, email: user.email, version: user.session_version },
-                secret,
-                { expiresIn: '24h' }
-            );
-
-            res.json({
-                token: authToken,
-                user: {
-                    id: user.id,
-                    email: user.email,
-                    name: user.full_name,
-                    role: user.role,
-                    team_id: user.team_id,
-                    is_active: user.is_active
-                }
-            });
-        } else {
-            res.status(401).json({ error: 'Authenticator code not accepted' });
-        }
-    } catch (error) {
-        console.error('2FA login error:', error);
-        res.status(500).json({ error: 'Login failed' });
-    }
-});
-
 // ==============================================
 // ERROR HANDLING MIDDLEWARE
 // ==============================================
@@ -2706,7 +2678,10 @@ app.use((req, res) => {
 });
 
 app.use((err, req, res, next) => {
-    console.error('Server error:', err.stack);
+    if (err.status === 403) return res.status(403).json({ error: 'Origin is not allowed.' });
+    if (err.status === 413) return res.status(413).json({ error: 'Request body is too large.' });
+    if (err.status === 400) return res.status(400).json({ error: 'Invalid request body.' });
+    console.error('[API] Request failed:', err.code || err.name);
     res.status(500).json({ error: 'Internal server error' });
 });
 

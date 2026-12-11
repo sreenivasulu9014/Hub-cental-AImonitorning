@@ -87,7 +87,7 @@ const DashboardLayout = () => {
               <p className="px-3 mb-1.5 text-[10px] font-bold text-muted-foreground uppercase tracking-[0.17em]">{group.title}</p>
               <div className="space-y-0.5">
                 {group.items.map((item) => (
-                  <NavLink key={item.to} to={item.to} end={"end" in item ? item.end : false} onClick={() => setMobileNavOpen(false)} className={({ isActive }) => `group flex items-center gap-3 px-3 py-2 rounded-lg border transition-colors ${isActive ? "bg-primary/10 border-primary/20 text-primary" : "bg-transparent border-transparent text-muted-foreground hover:bg-secondary/50 hover:text-foreground"}`}>
+                  <NavLink key={item.to} to={item.to} onClick={() => setMobileNavOpen(false)} className={({ isActive }) => `group flex items-center gap-3 px-3 py-2 rounded-lg border transition-colors ${isActive ? "bg-primary/10 border-primary/20 text-primary" : "bg-transparent border-transparent text-muted-foreground hover:bg-secondary/50 hover:text-foreground"}`}>
                     {({ isActive }) => <><item.icon className={`w-4 h-4 shrink-0 ${isActive ? "text-primary" : "group-hover:text-foreground"}`} /><span className={`text-[13px] flex-1 ${isActive ? "font-semibold" : "font-medium"}`}>{item.label}</span>{isActive && <ChevronRight className="w-3 h-3 opacity-60" />}</>}
                   </NavLink>
                 ))}
