@@ -2,6 +2,8 @@
 
 InfraWatch is a live website availability and TLS monitoring workspace built with React, TypeScript, Vite, Express, and MySQL. It uses real HTTP/HTTPS probes and stores their results, check history, and incidents in MySQL.
 
+For hosted setup, see [Deploy with TiDB Cloud, Render, and Vercel](DEPLOYMENT.md).
+
 ## Run locally with XAMPP
 
 1. Start MySQL in XAMPP. The backend expects `127.0.0.1:3306` and database `growth99_hub`.

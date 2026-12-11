@@ -12,6 +12,10 @@ const crypto = require('crypto');
 const nodemailer = require('nodemailer');
 const { OAuth2Client } = require('google-auth-library');
 require('dotenv').config();
+const isProduction = process.env.NODE_ENV === 'production';
+if (isProduction && !process.env.JWT_SECRET) {
+    throw new Error('Set JWT_SECRET before starting the production API.');
+}
 const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
 const {
     initializeUptimeTables,
@@ -278,9 +282,9 @@ async function recordAuditLog(adminId, actionType, targetType, targetId, oldValu
 app.use(cors({
     origin: (origin, callback) => {
         // Vite may choose 8081 (or another port) when its default port is occupied.
-        const isLocalDevelopmentOrigin = !origin || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+        const isLocalDevelopmentOrigin = !isProduction && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
         const isConfiguredOrigin = origin === process.env.CORS_ORIGIN;
-        if (isLocalDevelopmentOrigin || isConfiguredOrigin) return callback(null, true);
+        if (!origin || isLocalDevelopmentOrigin || isConfiguredOrigin) return callback(null, true);
         return callback(new Error('Origin is not allowed by CORS'));
     },
     credentials: true,
@@ -310,6 +314,7 @@ const pool = mysql.createPool({
     password: process.env.DB_PASSWORD || '',
     database: process.env.DB_NAME || 'growth99_hub',
     port: process.env.DB_PORT || 3306,
+    ssl: process.env.DB_TLS === 'true' ? { rejectUnauthorized: true, verifyIdentity: true } : undefined,
     waitForConnections: true,
     connectionLimit: 10,
     queueLimit: 0,
@@ -658,108 +663,6 @@ async function initializeDatabase() {
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         `);
 
-        // Insert default teams
-        const defaultTeams = [
-            ['Infra', 'growth99infra@growth99.com', 'InfraTeamAdmin', '#2563eb', 'Infrastructure Team - Server & WordPress Management'],
-            ['SEO', 'seo.loginuser@growth99.com', 'SEOLoginuser', '#16a34a', 'SEO Team - Search Engine Optimization'],
-            ['Support', 'support.loginuser@growth99.net', 'Support', '#9333ea', 'Support Team - Client Support & Maintenance'],
-            ['Onboarding', 'onboarding.india@growth99.com', 'Onboarding', '#ea580c', 'Onboarding Team - New Client Setup']
-        ];
-
-        for (const [name, email, username, color, desc] of defaultTeams) {
-            await connection.execute(
-                `INSERT INTO teams(team_name, wp_account_email, wp_account_username, color_code, description) 
-                 VALUES(?, ?, ?, ?, ?) 
-                 ON DUPLICATE KEY UPDATE 
-                 wp_account_email = VALUES(wp_account_email),
-                 wp_account_username = VALUES(wp_account_username),
-                 color_code = VALUES(color_code),
-                 description = VALUES(description)`,
-                [name, email, username, color, desc]
-            );
-        }
-
-        // Seed security alerts for visualization
-        const [existingAlerts] = await connection.execute('SELECT COUNT(*) as count FROM security_alerts');
-        if (existingAlerts[0].count === 0) {
-            console.log('Seeding security alerts...');
-            const alerts = [
-                ['admin@growth99.com', 85, 'critical', 'Brute force attack detected from unique IPv6 cluster', 'New York, US', 'Chrome / Linux'],
-                ['seo.user@growth99.com', 45, 'medium', 'Multiple failed login attempts from unusual location', 'London, UK', 'Safari / macOS'],
-                ['infra.admin@growth99.com', 72, 'high', 'Suspicious magic login requested for high-value asset', 'Singapore, SG', 'Firefox / Windows'],
-                ['sreenivasulu.gangarapu@growth99.com', 12, 'low', 'Frequent profile updates within short interval', 'Bangalore, IN', 'Mobile App / Android']
-            ];
-            for (const alert of alerts) {
-                await connection.execute(
-                    'INSERT INTO security_alerts (user_email, risk_score, severity, details, location, device) VALUES (?, ?, ?, ?, ?, ?)',
-                    alert
-                );
-            }
-        }
-
-        // Seed default site-to-team mappings (Proper Access Control Strategy)
-        const [existingSiteAccess] = await connection.execute('SELECT COUNT(*) as count FROM site_access');
-        if (existingSiteAccess[0].count === 0) {
-            console.log('Seeding site-to-team access mapping...');
-            // Teams: 1=Infra, 2=SEO, 3=Support, 4=Onboarding
-            // Assuming sites were created with specific IDs or exist.
-            const accessMap = [
-                [1, 1], // Site 1 (Plugin Test) -> Infra
-                [2, 2], // Site 2 (Growth99 Main) -> SEO
-            ];
-            for (const [sId, tId] of accessMap) {
-                try {
-                    await connection.execute('INSERT IGNORE INTO site_access (site_id, team_id) VALUES (?, ?)', [sId, tId]);
-                } catch (e) { console.warn(`Failed to seed site access for ${sId}->${tId}`); }
-            }
-        }
-
-        // Insert default users
-        const defaultUsers = [
-            ['sreenivasulu.gangarapu@growth99.com', 'Sreenivasulu G', 1, 'super_admin', 'Hyderabad', 'India'],
-            ['growth99infra@growth99.com', 'Growth99 Infra', 1, 'admin', 'Hyderabad', 'India'],
-            ['chanakya@growth99.com', 'Chanakya', 2, 'user', 'San Francisco', 'USA'],
-            ['saidinesh@growth99.com', 'Saidinesh', 4, 'user', 'Mumbai', 'India'],
-            ['reshmi.sukumar@growth99.com', 'Reshmi Sukumar', 3, 'user', 'Berlin', 'Germany']
-        ];
-
-        for (const [email, name, teamId, role, city, country] of defaultUsers) {
-            const [existingUsers] = await connection.execute('SELECT 1 FROM users WHERE email = ? LIMIT 1', [email]);
-            if (existingUsers.length) {
-                await connection.execute('UPDATE users SET full_name = ?, city = ?, country = ? WHERE email = ?', [name, city, country, email]);
-                continue;
-            }
-            await connection.execute(
-                `INSERT INTO users(email, full_name, team_id, role, city, country) 
-                 VALUES(?, ?, ?, ?, ?, ?) 
-                 ON DUPLICATE KEY UPDATE 
-                 full_name = VALUES(full_name),
-                 city = VALUES(city),
-                 country = VALUES(country)`,
-                [email, name, teamId, role, city, country] // team_id and role are only set on First Insert
-            );
-        }
-
-        // Seed login logs after creating their users. A fresh database may have no sites.
-        const [existingLogs] = await connection.execute('SELECT COUNT(*) as count FROM login_logs');
-        if (existingLogs[0].count === 0) {
-            console.log('Seeding historic login logs...');
-            const historicLogs = [
-                ['sreenivasulu.gangarapu@growth99.com', 1, '103.21.58.192', 'India', 'Hyderabad', 'Desktop', 'Chrome', 'Windows', 'success', 5],
-                ['chanakya@growth99.com', 2, '72.14.201.18', 'USA', 'San Francisco', 'Desktop', 'Firefox', 'macOS', 'success', 8],
-                ['reshmi.sukumar@growth99.com', 3, '185.220.101.45', 'Germany', 'Berlin', 'Desktop', 'Chrome', 'Linux', 'suspicious', 72],
-                ['saidinesh@growth99.com', 4, '49.37.152.88', 'India', 'Mumbai', 'Mobile', 'Safari', 'iOS', 'success', 4],
-                ['unknown@growth99.com', 1, '91.108.12.34', 'Russia', 'Moscow', 'Desktop', 'Chrome', 'Windows', 'failed', 95]
-            ];
-            for (const [email, siteId, ...details] of historicLogs) {
-                await connection.execute(
-                    `INSERT INTO login_logs (user_email, user_id, site_id, ip_address, country, city, device_type, browser, os, status, risk_score)
-                     VALUES (?, (SELECT id FROM users WHERE email = ?), (SELECT id FROM sites WHERE id = ?), ?, ?, ?, ?, ?, ?, ?, ?)`,
-                    [email, email, siteId, ...details]
-                );
-            }
-        }
-
         // Ensure ip_address exists in users table (safer MySQL approach)
         try {
             const [columns] = await connection.execute('SHOW COLUMNS FROM users LIKE "ip_address"');
@@ -772,7 +675,7 @@ async function initializeDatabase() {
         }
 
         console.log('✅ Database tables initialized');
-        console.log('✅ Default teams and users created');
+        if (!isProduction) await seedDevelopmentData(connection);
 
         return true;
     } catch (error) {
@@ -783,11 +686,120 @@ async function initializeDatabase() {
     }
 }
 
+async function seedDevelopmentData(connection) {
+    // Insert default teams
+    const defaultTeams = [
+        ['Infra', 'growth99infra@growth99.com', 'InfraTeamAdmin', '#2563eb', 'Infrastructure Team - Server & WordPress Management'],
+        ['SEO', 'seo.loginuser@growth99.com', 'SEOLoginuser', '#16a34a', 'SEO Team - Search Engine Optimization'],
+        ['Support', 'support.loginuser@growth99.net', 'Support', '#9333ea', 'Support Team - Client Support & Maintenance'],
+        ['Onboarding', 'onboarding.india@growth99.com', 'Onboarding', '#ea580c', 'Onboarding Team - New Client Setup']
+    ];
+
+    for (const [name, email, username, color, desc] of defaultTeams) {
+        await connection.execute(
+            `INSERT INTO teams(team_name, wp_account_email, wp_account_username, color_code, description)
+             VALUES(?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+             wp_account_email = VALUES(wp_account_email),
+             wp_account_username = VALUES(wp_account_username),
+             color_code = VALUES(color_code),
+             description = VALUES(description)`,
+            [name, email, username, color, desc]
+        );
+    }
+
+    // Seed security alerts for visualization
+    const [existingAlerts] = await connection.execute('SELECT COUNT(*) as count FROM security_alerts');
+    if (existingAlerts[0].count === 0) {
+        console.log('Seeding security alerts...');
+        const alerts = [
+            ['admin@growth99.com', 85, 'critical', 'Brute force attack detected from unique IPv6 cluster', 'New York, US', 'Chrome / Linux'],
+            ['seo.user@growth99.com', 45, 'medium', 'Multiple failed login attempts from unusual location', 'London, UK', 'Safari / macOS'],
+            ['infra.admin@growth99.com', 72, 'high', 'Suspicious magic login requested for high-value asset', 'Singapore, SG', 'Firefox / Windows'],
+            ['sreenivasulu.gangarapu@growth99.com', 12, 'low', 'Frequent profile updates within short interval', 'Bangalore, IN', 'Mobile App / Android']
+        ];
+        for (const alert of alerts) {
+            await connection.execute(
+                'INSERT INTO security_alerts (user_email, risk_score, severity, details, location, device) VALUES (?, ?, ?, ?, ?, ?)',
+                alert
+            );
+        }
+    }
+
+    // Seed default site-to-team mappings (Proper Access Control Strategy)
+    const [existingSiteAccess] = await connection.execute('SELECT COUNT(*) as count FROM site_access');
+    if (existingSiteAccess[0].count === 0) {
+        console.log('Seeding site-to-team access mapping...');
+        // Teams: 1=Infra, 2=SEO, 3=Support, 4=Onboarding
+        // Assuming sites were created with specific IDs or exist.
+        const accessMap = [
+            [1, 1], // Site 1 (Plugin Test) -> Infra
+            [2, 2], // Site 2 (Growth99 Main) -> SEO
+        ];
+        for (const [sId, tId] of accessMap) {
+            try {
+                await connection.execute('INSERT IGNORE INTO site_access (site_id, team_id) VALUES (?, ?)', [sId, tId]);
+            } catch (e) { console.warn(`Failed to seed site access for ${sId}->${tId}`); }
+        }
+    }
+
+    // Insert default users
+    const defaultUsers = [
+        ['sreenivasulu.gangarapu@growth99.com', 'Sreenivasulu G', 1, 'super_admin', 'Hyderabad', 'India'],
+        ['growth99infra@growth99.com', 'Growth99 Infra', 1, 'admin', 'Hyderabad', 'India'],
+        ['chanakya@growth99.com', 'Chanakya', 2, 'user', 'San Francisco', 'USA'],
+        ['saidinesh@growth99.com', 'Saidinesh', 4, 'user', 'Mumbai', 'India'],
+        ['reshmi.sukumar@growth99.com', 'Reshmi Sukumar', 3, 'user', 'Berlin', 'Germany']
+    ];
+
+    for (const [email, name, teamId, role, city, country] of defaultUsers) {
+        const [existingUsers] = await connection.execute('SELECT 1 FROM users WHERE email = ? LIMIT 1', [email]);
+        if (existingUsers.length) {
+            await connection.execute('UPDATE users SET full_name = ?, city = ?, country = ? WHERE email = ?', [name, city, country, email]);
+            continue;
+        }
+        await connection.execute(
+            `INSERT INTO users(email, full_name, team_id, role, city, country)
+             VALUES(?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+             full_name = VALUES(full_name),
+             city = VALUES(city),
+             country = VALUES(country)`,
+            [email, name, teamId, role, city, country] // team_id and role are only set on First Insert
+        );
+    }
+
+    // Seed login logs after creating their users. A fresh database may have no sites.
+    const [existingLogs] = await connection.execute('SELECT COUNT(*) as count FROM login_logs');
+    if (existingLogs[0].count === 0) {
+        console.log('Seeding historic login logs...');
+        const historicLogs = [
+            ['sreenivasulu.gangarapu@growth99.com', 1, '103.21.58.192', 'India', 'Hyderabad', 'Desktop', 'Chrome', 'Windows', 'success', 5],
+            ['chanakya@growth99.com', 2, '72.14.201.18', 'USA', 'San Francisco', 'Desktop', 'Firefox', 'macOS', 'success', 8],
+            ['reshmi.sukumar@growth99.com', 3, '185.220.101.45', 'Germany', 'Berlin', 'Desktop', 'Chrome', 'Linux', 'suspicious', 72],
+            ['saidinesh@growth99.com', 4, '49.37.152.88', 'India', 'Mumbai', 'Mobile', 'Safari', 'iOS', 'success', 4],
+            ['unknown@growth99.com', 1, '91.108.12.34', 'Russia', 'Moscow', 'Desktop', 'Chrome', 'Windows', 'failed', 95]
+        ];
+        for (const [email, siteId, ...details] of historicLogs) {
+            await connection.execute(
+                `INSERT INTO login_logs (user_email, user_id, site_id, ip_address, country, city, device_type, browser, os, status, risk_score)
+                 VALUES (?, (SELECT id FROM users WHERE email = ?), (SELECT id FROM sites WHERE id = ?), ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [email, email, siteId, ...details]
+            );
+        }
+    }
+}
+
 // ==============================================
 // HEALTH CHECK ENDPOINTS
 // ==============================================
 
-app.get('/api/health', (req, res) => {
+app.get('/api/health', async (req, res) => {
+    try {
+        await pool.query({ sql: 'SELECT 1', timeout: 3000 });
+    } catch {
+        return res.status(503).json({ status: 'unavailable', database: 'unavailable' });
+    }
     res.json({
         status: 'healthy',
         timestamp: new Date().toISOString(),

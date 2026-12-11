@@ -1,0 +1,34 @@
+services:
+  - type: web
+    name: nexwatch-api
+    runtime: node
+    branch: main
+    rootDir: backend
+    plan: free
+    region: singapore
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "22.x"
+      - key: SKIP_INSTALL_DEPS
+        value: "true"
+      - key: TRUST_PROXY_HOPS
+        value: "1"
+      - key: DB_PORT
+        value: "4000"
+      - key: DB_NAME
+        value: growth99_hub
+      - key: DB_TLS
+        value: "true"
+      - key: DB_HOST
+        sync: false
+      - key: DB_USER
+        sync: false
+      - key: DB_PASSWORD
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
