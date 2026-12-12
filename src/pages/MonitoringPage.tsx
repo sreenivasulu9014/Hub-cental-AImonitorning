@@ -27,7 +27,7 @@ import {
   ResponsiveContainer,
 } from "recharts";
 import { toast } from "sonner";
-import { apiFetch, API_BASE_URL } from "@/lib/api";
+import { apiFetch, monitoringError } from "@/lib/api";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { defaultMonitorOptions, getMonitorOptions, MonitorForm } from "./MonitorForm";
 import type { MonitorFormValues } from "./MonitorForm";
@@ -108,7 +108,8 @@ const MonitoringPage = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [isCheckingAll, setIsCheckingAll] = useState(false);
   const [checkingId, setCheckingId] = useState<number | null>(null);
-  const [backendOffline, setBackendOffline] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const backendOffline = Boolean(loadError);
 
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<"ALL" | MonitorStatus | "SSL">("ALL");
@@ -144,15 +145,17 @@ const MonitoringPage = () => {
     if (!silent) setIsLoading(true);
     try {
       const res = await apiFetch("/uptime/monitors");
-      if (!res.ok) throw new Error("Failed to fetch monitors");
+      if (!res.ok) {
+        setLoadError(monitoringError(res.status));
+        return;
+      }
       const data = await res.json();
       setMonitors(data.monitors || []);
       setSummary(data.summary || {});
       setHasLoaded(true);
-      setBackendOffline(false);
-    } catch (err) {
-      setBackendOffline(true);
-      if (!silent) toast.error(`Cannot reach uptime backend server (${new URL(API_BASE_URL).host})`);
+      setLoadError("");
+    } catch {
+      setLoadError(monitoringError());
     } finally {
       if (!silent) setIsLoading(false);
     }
@@ -430,7 +433,7 @@ const MonitoringPage = () => {
           </div>
 
           {backendOffline && <p role="status" className="rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive">
-            {hasLoaded ? "The monitor API is unavailable. Showing the last results loaded." : "Unable to load monitors. Use Refresh monitors to try again."}
+            {loadError} {hasLoaded && "Showing the last results loaded."}
           </p>}
 
           {isLoading && !hasLoaded ? <div role="status" className="rounded-xl border border-border bg-card px-4 py-12 text-center text-sm text-muted-foreground">Loading monitors…</div>

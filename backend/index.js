@@ -141,8 +141,10 @@ async function authenticate(req, res, next) {
 // 🔐 GLOBAL SECURITY MIDDLEWARE
 async function securityMiddleware(req, res, next) {
     try {
-        // Bypass for health checks
-        if (req.path === '/api/health' || req.path === '/api/system/health' || /^\/api\/auth\/(otp\/send|otp\/verify|google(?:\/config)?)$/.test(req.path)) return next();
+        // The public workspace uses account and team authorization. Network restrictions
+        // apply to the legacy enterprise routes after the session has been verified.
+        if (!req.user || req.user.account_status === 'SELF_SERVICE' ||
+            req.path === '/auth/me' || req.path === '/uptime' || req.path.startsWith('/uptime/')) return next();
 
         // Detect real client IP using robust extraction
         const ip = getRealIP(req);
@@ -348,11 +350,7 @@ app.use('/api', (req, res, next) => {
     next();
 });
 
-// Apply security middleware GLOBALLY to all routes
-app.use(securityMiddleware);
-
-// Auth middleware applied to API routes
-app.use('/api', authenticate);
+app.use('/api', authenticate, securityMiddleware);
 app.use(['/api/admin', '/api/security'], requireAdmin);
 
 // ==============================================

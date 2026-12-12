@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Activity, AlertTriangle, ArrowRight, Clock3, Globe2, RefreshCw, ShieldCheck, Wifi } from "lucide-react";
 import { Link } from "react-router-dom";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, monitoringError } from "@/lib/api";
 
 type Monitor = { id: number; name: string; url: string; current_status: string; last_error?: string | null; last_checked_at?: string | null; last_response_time?: number | null; recent_checks?: { status: string; checked_at: string; response_time_ms: number | null }[] };
 type Incident = { id: number; monitor_name: string; monitor_url: string; status: string; error_message?: string; started_at: string };
@@ -14,12 +14,15 @@ export default function CommandCenterPage() {
   const refresh = useCallback(async () => {
     try {
       const [monitorResponse, incidentResponse] = await Promise.all([apiFetch("/uptime/monitors"), apiFetch("/uptime/incidents")]);
-      if (!monitorResponse.ok || !incidentResponse.ok) throw new Error("Operations API is unavailable");
+      if (!monitorResponse.ok || !incidentResponse.ok) {
+        setError(monitoringError(!monitorResponse.ok ? monitorResponse.status : incidentResponse.status));
+        return;
+      }
       const [monitorData, incidentData] = await Promise.all([monitorResponse.json(), incidentResponse.json()]);
       setMonitors(monitorData.monitors || []);
       setIncidents(incidentData || []);
       setError("");
-    } catch (e) { setError(e instanceof Error ? e.message : "Could not refresh operations data"); }
+    } catch { setError(monitoringError()); }
     finally { setLoading(false); }
   }, []);
   useEffect(() => { refresh(); const timer = window.setInterval(refresh, 15000); return () => window.clearInterval(timer); }, [refresh]);
@@ -40,7 +43,7 @@ export default function CommandCenterPage() {
   return <div className="space-y-6">
     <div className="flex flex-wrap items-start justify-between gap-4"><div><p className="text-[10px] font-bold uppercase tracking-[.18em] text-primary">REAL-TIME OPERATIONS</p><h1 className="mt-2 text-2xl font-bold tracking-tight">Command center</h1><p className="mt-1 text-sm text-muted-foreground">A live view of configured website probes and recorded incidents.</p></div><button onClick={refresh} className="inline-flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs font-semibold hover:bg-secondary"><RefreshCw className="h-3.5 w-3.5" />Refresh</button></div>
     {error && <div role="alert" className="rounded-xl border border-destructive/25 bg-destructive/5 p-4 text-sm text-destructive">{error}</div>}
-    <div className="rounded-xl border border-amber-500/20 bg-amber-500/[.04] px-4 py-3 text-xs leading-5 text-amber-200"><ShieldCheck className="mr-2 inline h-4 w-4" />Only results returned by live website checks are shown here. Geographic coverage, server telemetry, and network traces are unavailable until their integrations are connected.</div>
+    <div className="rounded-xl border border-amber-500/20 bg-amber-500/[.04] px-4 py-3 text-xs leading-5 text-amber-200"><ShieldCheck className="mr-2 inline h-4 w-4" />Website monitoring only. Coverage across regions, server telemetry, and network traces require integrations.</div>
     <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">{([["Configured monitors", loading ? "—" : counts.total, Activity, "text-primary"], ["Operational", loading ? "—" : counts.up, Wifi, "text-emerald-400"], ["Offline", loading ? "—" : counts.down, AlertTriangle, "text-destructive"], ["Open incidents", loading ? "—" : openIncidents.length, Clock3, "text-amber-400"]] as const).map(([label, value, Icon, tone]) => <div key={label} className="rounded-xl border border-border bg-card p-4"><div className="flex items-center justify-between"><span className="text-xs text-muted-foreground">{label}</span><Icon className={`h-4 w-4 ${tone}`} /></div><p className="mt-4 text-2xl font-bold">{value}</p><p className="mt-1 text-[10px] text-muted-foreground">Source: live workspace records</p></div>)}</div>
     <div className="grid gap-4 xl:grid-cols-[1.2fr_.8fr]">
       <section className="rounded-xl border border-border bg-card"><div className="flex items-center justify-between border-b border-border px-4 py-3"><div><h2 className="text-sm font-semibold">Live incident stream</h2><p className="text-[10px] text-muted-foreground">Most recent checks and open incidents</p></div><Link to="/app/incidents" className="text-xs font-semibold text-primary">All incidents <ArrowRight className="ml-1 inline h-3.5 w-3.5" /></Link></div>{feed.length ? <div className="divide-y divide-border">{feed.map((event) => <div key={event.key} className="flex items-center gap-3 px-4 py-3"><span className={`flex h-8 w-8 items-center justify-center rounded-lg ${event.critical ? "bg-destructive/10 text-destructive" : "bg-emerald-500/10 text-emerald-400"}`}>{event.critical ? <AlertTriangle className="h-4 w-4" /> : <Activity className="h-4 w-4" />}</span><div className="min-w-0 flex-1"><p className="truncate text-xs font-semibold">{event.title}</p><p className="mt-0.5 truncate text-[10px] text-muted-foreground">{event.detail}</p></div><time className="shrink-0 text-[10px] text-muted-foreground">{event.time ? new Date(event.time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "—"}</time></div>)}</div> : <div className="p-8 text-center text-xs text-muted-foreground">{loading ? "Loading live activity…" : "No completed checks or incidents have been recorded yet."}</div>}</section>

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { Activity, AlertTriangle, ArrowDownRight, ArrowUpRight, Clock3, Globe2, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { apiFetch, API_BASE_URL } from "@/lib/api";
+import { apiFetch, monitoringError } from "@/lib/api";
 type Check = { status: string; response_time_ms: number | null; checked_at: string };
 type Monitor = { id: number; name: string; url: string; current_status: string; uptime_24h: number; last_response_time: number | null; last_checked_at: string | null; recent_checks: Check[] };
 
@@ -23,16 +23,19 @@ function StatCard({ label, value, foot, icon: Icon, tone = "primary" }: { label:
 const OverviewPage = () => {
   const [monitors, setMonitors] = useState<Monitor[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [errorStatus, setErrorStatus] = useState<number | null>(null);
   const load = useCallback(async () => {
     try {
       const response = await apiFetch("/uptime/monitors");
-      if (!response.ok) throw new Error(`Monitoring API returned ${response.status}`);
+      if (!response.ok) {
+        setErrorStatus(response.status);
+        return;
+      }
       const data = await response.json();
       setMonitors(data.monitors || []);
-      setError("");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Monitoring API unavailable");
+      setErrorStatus(null);
+    } catch {
+      setErrorStatus(0);
     } finally { setLoading(false); }
   }, []);
   useEffect(() => {
@@ -74,10 +77,10 @@ const OverviewPage = () => {
   return <div className="space-y-6">
     <div className="flex flex-wrap items-start justify-between gap-4">
       <div><div className="flex items-center gap-2 text-[11px] text-muted-foreground"><span>Workspace</span><span>/</span><span className="text-foreground">Overview</span></div><h1 className="mt-2 text-2xl md:text-3xl font-semibold tracking-tight">Infrastructure overview</h1><p className="mt-1 text-sm text-muted-foreground">Live health from configured website monitors and TLS probes.</p></div>
-      <div className="flex items-center gap-2"><span className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs text-muted-foreground"><span className={`w-2 h-2 rounded-full ${error ? "bg-destructive" : "bg-emerald-500"}`} />{error ? "API unavailable" : "Live data"}</span><button onClick={() => { setLoading(true); load(); }} className="rounded-lg border border-border bg-card p-2.5 hover:bg-secondary" title="Refresh"><RefreshCw className="w-4 h-4" /></button></div>
+      <div className="flex items-center gap-2"><span className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs text-muted-foreground"><span className={`w-2 h-2 rounded-full ${errorStatus !== null ? "bg-destructive" : loading ? "bg-amber-400" : "bg-emerald-500"}`} />{errorStatus !== null ? "Data unavailable" : loading ? "Loading" : "Live data"}</span><button onClick={() => { setLoading(true); load(); }} className="rounded-lg border border-border bg-card p-2.5 hover:bg-secondary" title="Refresh"><RefreshCw className="w-4 h-4" /></button></div>
     </div>
 
-    {error && <div className="rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive">Could not load live monitoring data: {error}. Verify the backend is running on {new URL(API_BASE_URL).host}.</div>}
+    {errorStatus !== null && <div role="status" className="rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive">{monitoringError(errorStatus)} {errorStatus === 401 && <Link to="/login" className="underline">Sign in</Link>}</div>}
 
     <div className="grid grid-cols-2 xl:grid-cols-5 gap-3">
       <StatCard label="Monitored websites" value={loading ? "—" : stats.total} foot="Live monitors stored in MySQL" icon={Globe2} />

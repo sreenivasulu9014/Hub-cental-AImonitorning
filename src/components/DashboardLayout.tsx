@@ -32,7 +32,15 @@ const groups = [
 
 const DashboardLayout = () => {
   const [currentTime, setCurrentTime] = useState(new Date());
-  const [apiOnline, setApiOnline] = useState<boolean | null>(null);
+  const [apiStatus, setApiStatus] = useState<"checking" | "connected" | "sign-in" | "denied" | "unavailable">("checking");
+  const statusLabel = {
+    checking: "Checking connection…",
+    connected: "API & database connected",
+    "sign-in": "Sign in required",
+    denied: "Monitoring access denied",
+    unavailable: "Backend unavailable",
+  }[apiStatus];
+  const statusColor = apiStatus === "connected" ? "bg-success animate-pulse" : apiStatus === "checking" ? "bg-amber-400" : "bg-destructive";
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [globalSearch, setGlobalSearch] = useState("");
   const navigate = useNavigate();
@@ -48,9 +56,9 @@ const DashboardLayout = () => {
     const checkStatus = async () => {
       try {
         const res = await apiFetch("/uptime/status");
-        if (mounted) setApiOnline(res.ok);
+        if (mounted) setApiStatus(res.ok ? "connected" : res.status === 401 ? "sign-in" : res.status === 403 ? "denied" : "unavailable");
       } catch {
-        if (mounted) setApiOnline(false);
+        if (mounted) setApiStatus("unavailable");
       }
     };
     checkStatus();
@@ -100,9 +108,9 @@ const DashboardLayout = () => {
           <div className="px-3 py-3 rounded-xl bg-secondary/40 border border-border/60">
             <div className="flex items-center justify-between">
               <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5"><Database className="w-3.5 h-3.5 text-primary" />Live monitoring engine</span>
-              <span className={`h-2 w-2 rounded-full ${apiOnline ? "bg-success animate-pulse" : apiOnline === false ? "bg-destructive" : "bg-amber-400"}`} />
+              <span className={`h-2 w-2 rounded-full ${statusColor}`} />
             </div>
-            <p className="text-xs font-semibold text-foreground mt-1.5">{apiOnline ? "API & database connected" : apiOnline === false ? "Backend unavailable" : "Checking connection…"}</p>
+            <p className="text-xs font-semibold text-foreground mt-1.5">{statusLabel}</p>
             <p className="text-[10px] text-muted-foreground mt-1">Live website and TLS probes</p>
           </div>
           <div className="flex items-center justify-between px-2 pt-3">
@@ -116,7 +124,7 @@ const DashboardLayout = () => {
         <header className="h-[60px] border-b border-border flex items-center justify-between px-4 md:px-8 shrink-0 bg-background/80 backdrop-blur-xl z-30">
           <div className="flex items-center gap-3">
             <button aria-label="Open navigation" onClick={() => setMobileNavOpen(true)} className="lg:hidden p-2 -ml-2 text-muted-foreground"><Menu className="w-4 h-4" /></button>
-            <span className={`h-2 w-2 rounded-full ${apiOnline ? "bg-success animate-pulse" : apiOnline === false ? "bg-destructive" : "bg-amber-400"}`} />
+            <span className={`h-2 w-2 rounded-full ${statusColor}`} />
             <span className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">Infrastructure health</span>
           </div>
           <div className="flex items-center gap-3">
