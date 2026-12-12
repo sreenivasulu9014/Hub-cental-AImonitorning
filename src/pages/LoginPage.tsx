@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { ArrowRight, Loader2, LockKeyhole, Mail, Radio, ShieldCheck } from "lucide-react";
 import { useAuth } from "@/lib/auth-context";
 
@@ -21,6 +21,9 @@ declare global {
 const LoginPage = () => {
   const { login, loginWithGoogle } = useAuth();
   const navigate = useNavigate();
+  const [search] = useSearchParams();
+  const requestedIncident = search.get("next")?.match(/^\/app\/incidents\?incident=([1-9][0-9]{0,18})$/);
+  const destination = requestedIncident ? requestedIncident[0] : "/app/overview";
   const googleButton = useRef<HTMLDivElement>(null);
   const googleLoginRef = useRef(loginWithGoogle);
   googleLoginRef.current = loginWithGoogle;
@@ -64,7 +67,7 @@ const LoginPage = () => {
           setError("");
           try {
             await googleLoginRef.current(credential);
-            navigate("/app/overview", { replace: true });
+            navigate(destination, { replace: true });
           } catch (err) {
             setError(err instanceof Error ? err.message : "Google sign-in failed.");
           } finally { setLoading(false); }
@@ -93,7 +96,7 @@ const LoginPage = () => {
       setGoogleStatus("Google sign-in could not load. Refresh the page or continue with email.");
     };
     document.head.appendChild(script);
-  }, [googleClientId, navigate]);
+  }, [destination, googleClientId, navigate]);
 
   const requestCode = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -121,7 +124,7 @@ const LoginPage = () => {
     setError("");
     try {
       const result = await login(email, code, fullName);
-      if (result.success) navigate("/app/overview", { replace: true });
+      if (result.success) navigate(destination, { replace: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Verification failed");
     } finally { setLoading(false); }

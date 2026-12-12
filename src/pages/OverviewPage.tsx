@@ -76,7 +76,7 @@ const OverviewPage = () => {
 
   return <div className="space-y-6">
     <div className="flex flex-wrap items-start justify-between gap-4">
-      <div><div className="flex items-center gap-2 text-[11px] text-muted-foreground"><span>Workspace</span><span>/</span><span className="text-foreground">Overview</span></div><h1 className="mt-2 text-2xl md:text-3xl font-semibold tracking-tight">Infrastructure overview</h1><p className="mt-1 text-sm text-muted-foreground">Live health from configured website monitors and TLS probes.</p></div>
+      <div><div className="flex items-center gap-2 text-[11px] text-muted-foreground"><span>Workspace</span><span>/</span><span className="text-foreground">Overview</span></div><h1 className="mt-2 text-2xl md:text-3xl font-semibold tracking-tight">Monitors overview</h1><p className="mt-1 text-sm text-muted-foreground">Live health from configured website monitors and TLS probes.</p></div>
       <div className="flex items-center gap-2"><span className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs text-muted-foreground"><span className={`w-2 h-2 rounded-full ${errorStatus !== null ? "bg-destructive" : loading ? "bg-amber-400" : "bg-emerald-500"}`} />{errorStatus !== null ? "Data unavailable" : loading ? "Loading" : "Live data"}</span><button onClick={() => { setLoading(true); load(); }} className="rounded-lg border border-border bg-card p-2.5 hover:bg-secondary" title="Refresh"><RefreshCw className="w-4 h-4" /></button></div>
     </div>
 

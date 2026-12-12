@@ -6,6 +6,7 @@ const https = require('https');
 const dns = require('dns');
 const net = require('net');
 const { URL } = require('url');
+const { incidentEmailConfig, initializeIncidentEmailTable, queueIncidentEmail, deliverIncidentEmails } = require('./incidentEmail');
 
 const httpsAgent = new https.Agent({
     rejectUnauthorized: false // Allow reading status even when SSL has warnings, SSL check tracks validity separately
@@ -282,6 +283,7 @@ async function initializeUptimeTables(pool) {
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         `);
 
+        await initializeIncidentEmailTable(conn);
         const [countRows] = await conn.execute('SELECT COUNT(*) AS cnt FROM uptime_monitors');
         if (countRows[0].cnt === 0) {
             try {
@@ -311,6 +313,44 @@ async function initializeUptimeTables(pool) {
 }
 
 const activeChecks = new Set();
+
+async function recordIncidentTransition(pool, monitor, url, status, error, statusCode = null) {
+    const connection = await pool.getConnection();
+    try {
+        await connection.beginTransaction();
+        const [[owner]] = await connection.execute(
+            'SELECT created_by_user_id, team_id FROM uptime_monitors WHERE id = ? FOR UPDATE', [monitor.id]
+        );
+        if (owner) {
+            const [open] = await connection.execute(
+                "SELECT id FROM uptime_incidents WHERE monitor_id = ? AND status = 'OPEN' FOR UPDATE", [monitor.id]
+            );
+            if (status === 'DOWN' && !open.length) {
+                const [insert] = await connection.execute(
+                    `INSERT INTO uptime_incidents (monitor_id, monitor_name, monitor_url, status, error_message, status_code)
+                     VALUES (?, ?, ?, 'OPEN', ?, ?)`, [monitor.id, monitor.name, url, error || 'Site unreachable', statusCode]
+                );
+                const [[incident]] = await connection.execute('SELECT * FROM uptime_incidents WHERE id = ?', [insert.insertId]);
+                await queueIncidentEmail(connection, incident, owner, 'DOWN');
+            } else if (status === 'UP' && open.length) {
+                await connection.execute(`
+                    UPDATE uptime_incidents SET status = 'RESOLVED', resolved_at = NOW(),
+                    duration_seconds = TIMESTAMPDIFF(SECOND, started_at, NOW())
+                    WHERE monitor_id = ? AND status = 'OPEN'`, [monitor.id]);
+                for (const { id } of open) {
+                    const [[incident]] = await connection.execute('SELECT * FROM uptime_incidents WHERE id = ?', [id]);
+                    await queueIncidentEmail(connection, incident, owner, 'UP');
+                }
+            }
+        }
+        await connection.commit();
+    } catch (error) {
+        await connection.rollback();
+        throw error;
+    } finally {
+        connection.release();
+    }
+}
 
 /**
  * Perform a live HTTP + SSL check for a single monitor and persist to MySQL
@@ -346,17 +386,7 @@ async function checkSingleMonitor(pool, monitor) {
                  uptime_24h = ?, last_checked_at = NOW() WHERE id = ?`,
                 [errorMessage, uptime24h, monitor.id]
             );
-            const [openIncidents] = await pool.execute(
-                `SELECT id FROM uptime_incidents WHERE monitor_id = ? AND status = 'OPEN' LIMIT 1`,
-                [monitor.id]
-            );
-            if (openIncidents.length === 0) {
-                await pool.execute(
-                    `INSERT INTO uptime_incidents (monitor_id, monitor_name, monitor_url, status, error_message)
-                     VALUES (?, ?, ?, 'OPEN', ?)`,
-                    [monitor.id, monitor.name, normalizeUrl(monitor.url), errorMessage]
-                );
-            }
+            await recordIncidentTransition(pool, monitor, normalizeUrl(monitor.url), 'DOWN', errorMessage);
         } catch (dbErr) {
             console.error(`[UPTIME] Could not save failed validation for monitor ${monitor.id}:`, dbErr.message);
         }
@@ -444,29 +474,7 @@ async function checkSingleMonitor(pool, monitor) {
         const upCount = Number(uptimeRows[0]?.up_count || 0);
         const uptime24h = total > 0 ? Number(((upCount / total) * 100).toFixed(2)) : 100.0;
 
-        // Handle incident transitions
-        if (newStatus === 'DOWN') {
-            const [openInc] = await pool.execute(
-                `SELECT id FROM uptime_incidents WHERE monitor_id = ? AND status = 'OPEN' LIMIT 1`,
-                [monitor.id]
-            );
-            if (openInc.length === 0) {
-                await pool.execute(
-                    `INSERT INTO uptime_incidents (monitor_id, monitor_name, monitor_url, status, error_message, status_code)
-                     VALUES (?, ?, ?, 'OPEN', ?, ?)`,
-                    [monitor.id, monitor.name, targetUrl, errorMessage || 'Site unreachable', statusCode]
-                );
-            }
-        } else if (newStatus === 'UP') {
-            await pool.execute(
-                `UPDATE uptime_incidents
-                 SET status = 'RESOLVED',
-                     resolved_at = NOW(),
-                     duration_seconds = TIMESTAMPDIFF(SECOND, started_at, NOW())
-                 WHERE monitor_id = ? AND status = 'OPEN'`,
-                [monitor.id]
-            );
-        }
+        await recordIncidentTransition(pool, monitor, targetUrl, newStatus, errorMessage, statusCode);
 
         await pool.execute(
             `UPDATE uptime_monitors
@@ -558,12 +566,14 @@ function startUptimeScheduler(pool) {
     // Poll due monitors every 15 seconds
     schedulerInterval = setInterval(() => {
         runCheckBatch(pool, true).catch((err) => console.error('[UPTIME] Scheduler error:', err.message));
+        deliverIncidentEmails(pool).catch((err) => console.error('[INCIDENT EMAIL] Queue error:', err.code || err.name));
     }, 15000);
 
     // Trim checks older than 14 days once an hour
     setInterval(async () => {
         try {
             await pool.execute(`DELETE FROM uptime_checks WHERE checked_at < DATE_SUB(NOW(), INTERVAL 14 DAY)`);
+            await pool.execute(`DELETE FROM uptime_incident_email WHERE created_at < DATE_SUB(NOW(), INTERVAL 7 DAY)`);
         } catch {
             // ignore cleanup errors
         }
@@ -887,14 +897,28 @@ function createUptimeRouter(pool) {
 
     // GET all incidents
     router.get('/incidents', async (req, res) => {
+        const incidentId = req.query.incident;
+        if (incidentId !== undefined && (typeof incidentId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(incidentId))) {
+            return res.status(400).json({ error: 'Invalid incident ID' });
+        }
         try {
+            const filters = [];
+            const parameters = [];
+            if (!isAdmin(req)) {
+                filters.push('m.team_id = ?');
+                parameters.push(req.user.team_id);
+            }
+            if (incidentId) {
+                filters.push('i.id = ?');
+                parameters.push(incidentId);
+            }
             const [rows] = await pool.execute(`
                 SELECT i.* FROM uptime_incidents i
                 INNER JOIN uptime_monitors m ON m.id = i.monitor_id
-                ${isAdmin(req) ? '' : 'WHERE m.team_id = ?'}
+                ${filters.length ? `WHERE ${filters.join(' AND ')}` : ''}
                 ORDER BY FIELD(i.status, 'OPEN', 'RESOLVED'), i.started_at DESC
                 LIMIT 100
-            `, isAdmin(req) ? [] : [req.user?.team_id]);
+            `, parameters);
             res.json(rows);
         } catch (err) {
             res.status(500).json({ error: 'Failed to load incidents' });
@@ -911,6 +935,7 @@ function createUptimeRouter(pool) {
                 database: 'mysql-connected',
                 total_monitors: cnt[0].count,
                 scheduler_active: Boolean(schedulerInterval),
+                incident_email_configured: Boolean(incidentEmailConfig()),
                 timestamp: new Date().toISOString()
             });
         } catch (err) {

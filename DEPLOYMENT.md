@@ -42,3 +42,8 @@ See [Vite on Vercel](https://vercel.com/docs/frameworks/frontend/vite).
 - Keep `CORS_ORIGIN` set to the exact frontend origin. The Vercel content security policy allows the Render API at `https://nexwatch-api.onrender.com` and Google Identity Services. Update the CSP if the API moves to another host.
 - Google sign-in uses the public web client ID. Use an authorized JavaScript origin for each frontend domain and keep OAuth client secrets out of NEXWATCH.
 - Application rate limits are per API instance. For multiple backend instances, configure a shared rate-limit store. Browser sessions currently use bearer tokens, and privileged access should also be protected with MFA at the identity provider.
+
+## Incident emails and checkout
+
+- Verify a sending domain in Resend and store a sending-only `RESEND_API_KEY` and `INCIDENT_EMAIL_FROM` on Render. Set `APP_PUBLIC_URL` to the canonical Vercel origin if it differs from `CORS_ORIGIN`. Use an authorized test monitor to verify an outage and recovery in the intended inbox. Alerts go to the active account that created the monitor within its workspace. Render Free pauses scheduled checks and queued delivery while asleep.
+- Set the applicable public `VITE_CHECKOUT_*` hosted checkout URLs and `VITE_BILLING_EMAIL` on Vercel and redeploy. Set the amount, currency, and interval on the payment provider before publishing a link. Verify checkout in the provider's test mode first. The supplied UPI QR is for invoice payments with manual confirmation. Checkout does not automatically upgrade an account or enforce a limit.

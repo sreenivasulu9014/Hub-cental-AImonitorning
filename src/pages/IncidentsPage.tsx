@@ -1,4 +1,5 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
+import { Link, useSearchParams } from "react-router-dom";
 import { AlertTriangle, CheckCircle2, Clock, ExternalLink, RefreshCcw } from "lucide-react";
 import { toast } from "sonner";
 import { apiFetch } from "@/lib/api";
@@ -17,24 +18,27 @@ const IncidentsPage = () => {
   const [incidents, setIncidents] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
-  const fetchIncidents = async () => {
+  const [search] = useSearchParams();
+  const incidentId = search.get("incident");
+  const fetchIncidents = useCallback(async () => {
     setIsLoading(true);
     try {
-      const res = await apiFetch("/uptime/incidents");
+      const res = await apiFetch(incidentId ? `/uptime/incidents?incident=${encodeURIComponent(incidentId)}` : "/uptime/incidents");
       if (!res.ok) throw new Error("Failed to fetch incidents");
       setIncidents(await res.json());
     } catch {
+      setIncidents([]);
       toast.error("Failed to load incidents from backend");
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [incidentId]);
 
   useEffect(() => {
     fetchIncidents();
     const timer = setInterval(fetchIncidents, 15000);
     return () => clearInterval(timer);
-  }, []);
+  }, [fetchIncidents]);
 
   const openCount = incidents.filter((i) => i.status === "OPEN").length;
 
@@ -64,14 +68,15 @@ const IncidentsPage = () => {
         </button>
       </div>
 
+      {incidentId && <Link to="/app/incidents" className="inline-block text-sm font-semibold text-primary">View all incidents</Link>}
       <div className="glass-card rounded-2xl border border-border overflow-hidden">
         {isLoading ? (
           <div className="p-12 text-center text-sm text-muted-foreground">Loading incident history...</div>
         ) : incidents.length === 0 ? (
           <div className="p-12 text-center">
             <CheckCircle2 className="w-10 h-10 text-success mx-auto mb-3" />
-            <p className="text-base font-semibold text-foreground">Zero Incidents Recorded</p>
-            <p className="text-xs text-muted-foreground mt-1">Downtime events and automatic recoveries will appear here.</p>
+            <p className="text-base font-semibold text-foreground">{incidentId ? "Incident unavailable" : "No incidents recorded"}</p>
+            {!incidentId && <p className="text-xs text-muted-foreground mt-1">Downtime events and automatic recoveries will appear here.</p>}
           </div>
         ) : (
           <div className="overflow-x-auto">

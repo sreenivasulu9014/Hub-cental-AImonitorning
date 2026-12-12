@@ -27,8 +27,11 @@ const WebsiteMonitorRedirect = () => {
 
 const ProtectedWorkspace = () => {
   const { isAuthenticated, authReady } = useAuth();
+  const { pathname, search } = useLocation();
   if (!authReady) return <div className="min-h-screen grid place-items-center bg-background text-sm text-muted-foreground">Restoring secure session…</div>;
-  return isAuthenticated ? <Outlet /> : <Navigate to="/login" replace />;
+  const incidentLink = pathname === "/app/incidents" && /^\?incident=[1-9][0-9]{0,18}$/.test(search);
+  const loginUrl = incidentLink ? `/login?${new URLSearchParams({ next: pathname + search })}` : "/login";
+  return isAuthenticated ? <Outlet /> : <Navigate to={loginUrl} replace />;
 };
 
 const App = () => (
@@ -57,6 +60,7 @@ const App = () => (
             <Route path="/documentation" element={<PublicWebsite />} />
             <Route path="/api-docs" element={<PublicWebsite />} />
             <Route path="/blog" element={<PublicWebsite />} />
+            <Route path="/blog/:slug" element={<PublicWebsite />} />
             <Route path="/about" element={<PublicWebsite />} />
             <Route path="/contact" element={<PublicWebsite />} />
             <Route path="/register" element={<PublicWebsite />} />
